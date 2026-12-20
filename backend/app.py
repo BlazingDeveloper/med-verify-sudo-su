@@ -1,81 +1,206 @@
-from flask import Flask, request, jsonify, Response
-from flask_cors import CORS 
-from dotenv import load_dotenv
 import os
-from flask_pymongo import PyMongo 
+import re
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 
-# --- LOAD ENV VARIABLES (CRITICAL: Must be at the very top of app.py) ---
-load_dotenv() 
+from bson import ObjectId
+from dotenv import load_dotenv
+from flask import Flask, g, jsonify, request, session
+from pymongo import DESCENDING, MongoClient
+from pymongo.errors import DuplicateKeyError
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
 
-# Import your core processing function from verifier.py
-from verifier import process_claim 
+from verifier import VerificationError, process_claim
 
-# --- 1. Initialize Flask App ---
-app = Flask(__name__)
-
-# --- 2. Configure MongoDB ---
-# Fetch the URI securely from the environment variables (from your .env file)
-app.config["MONGO_URI"] = os.environ.get("MONGO_URI")
-
-# CRITICAL CHECK: Ensure the URI was loaded
-if not app.config["MONGO_URI"]:
-    # If not found in .env, raise a critical error to prevent PyMongo crash
-    raise ValueError("FATAL: MONGO_URI environment variable is not set in the .env file.")
-    
-# Initialize the PyMongo object (unconnected initially)
-mongo = PyMongo()
-
-# Finalize the MongoDB connection using init_app
-mongo.init_app(app) 
-
-# --- ADDED: SUCCESS LOG ---
-print("MongoDB Atlas: Connection successful (Initialization Complete).") # Confirmation log
-
-# --- 3. Configure Gemini API Key Check ---
-# The client initialization is ALREADY handled in verifier.py (client = genai.Client()), 
-# which relies on the environment variable being set by load_dotenv() above.
-GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
-if not GEMINI_API_KEY:
-    print("FATAL: GEMINI_API_KEY environment variable is not set. AI calls will fail.")
-
-# --- 4. Enable CORS ---
-CORS(app)
+MAX_INPUT = 10_000
+UNKNOWN_USER_HASH = generate_password_hash("unknown")
 
 
-# --- 5. API Route Definition for Verification ---
-@app.route('/medverify/check', methods=['POST'])
-def check_claim():
-    """
-    Handles POST requests with user input (text or URL) and runs the MedVerify workflow.
-    """
-    data = request.get_json() 
-    raw_input = data.get('input')
-    
-    if not raw_input:
-        return jsonify({"error": "No input provided. Please enter a text or URL."}), 400
-    
-    print(f"--- Processing new input: {raw_input[:50]}...")
-    
-    try:
-        # Call the main processing function
-        result = process_claim(raw_input)
-        
-        print("--- Processing complete. Returning result.")
-        return jsonify(result), 200
-        
-    except Exception as e:
-        print(f"AN UNHANDLED ERROR OCCURRED: {e}")
-        return jsonify({
-            "error": "Internal server error during workflow execution.", 
-            "details": str(e)
-        }), 500
+class BadRequest(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
 
 
-# --- Default Root Route (Optional but helpful for testing) ---
-@app.route('/', methods=['GET'])
-def home_page():
-    return "Welcome to the MedVerify Backend API! POST your claims to /medverify/check"
+def text_field(data, name, label, max_length, required=True):
+    value = data.get(name) or ""
+    if not isinstance(value, str):
+        raise BadRequest(f"{label} must be text.")
+    value = value.strip()
+    if required and not value:
+        raise BadRequest(f"{label} is required.")
+    if len(value) > max_length:
+        raise BadRequest(f"{label} is too long.")
+    return value
 
-# --- Run the App ---
-if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+
+def create_app(db, gemini, secret_key, secure_cookies=False):
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=secret_key,
+        MAX_CONTENT_LENGTH=100_000,
+        PERMANENT_SESSION_LIFETIME=timedelta(days=14),
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=secure_cookies,
+    )
+    db.users.create_index("email", unique=True)
+    db.claims.create_index([("user_id", 1), ("checked_at", DESCENDING)])
+    db.submissions.create_index([("user_id", 1), ("submitted_at", DESCENDING)])
+
+    def body():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise BadRequest("Send a JSON object.")
+        return data
+
+    def signed_in(view):
+        @wraps(view)
+        def wrapper(*args, **kwargs):
+            user_id = session.get("user_id")
+            g.user = db.users.find_one({"_id": ObjectId(user_id)}) if user_id else None
+            if not g.user:
+                raise BadRequest("Please sign in.", 401)
+            return view(*args, **kwargs)
+        return wrapper
+
+    def start_session(user):
+        session.clear()
+        session.permanent = True
+        session["user_id"] = str(user["_id"])
+        return public(user)
+
+    def public(user):
+        return {"username": user["username"], "email": user["email"]}
+
+    @app.errorhandler(BadRequest)
+    def bad_request(error):
+        return jsonify(error=str(error)), error.status
+
+    @app.errorhandler(VerificationError)
+    def verification_failed(error):
+        app.logger.warning("verification failed: %s", error.__cause__ or error)
+        return jsonify(error=str(error)), 502
+
+    @app.errorhandler(Exception)
+    def unexpected(error):
+        if isinstance(error, HTTPException):
+            return jsonify(error=error.description), error.code
+        app.logger.exception("unexpected error")
+        return jsonify(error="Something went wrong. Please try again."), 500
+
+    @app.get("/")
+    def home():
+        return jsonify(status="ok")
+
+    # Accounts
+
+    @app.post("/signup")
+    def signup():
+        data = body()
+        username = text_field(data, "username", "Username", 50)
+        email = text_field(data, "email", "Email", 200).lower()
+        password = data.get("password")
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise BadRequest("Enter a valid email address.")
+        if not isinstance(password, str) or not 8 <= len(password) <= 200:
+            raise BadRequest("Use a password with at least 8 characters.")
+        user = {
+            "username": username, "email": email, "password_hash": generate_password_hash(password),
+            "created_at": datetime.now(timezone.utc),
+        }
+        try:
+            db.users.insert_one(user)
+        except DuplicateKeyError:
+            raise BadRequest("An account with this email already exists.", 409)
+        return jsonify(start_session(user)), 201
+
+    @app.post("/login")
+    def login():
+        data = body()
+        email = text_field(data, "email", "Email", 200).lower()
+        password = data.get("password")
+        user = db.users.find_one({"email": email})
+        # Checks a hash even for an unknown email, so the reply time gives nothing away.
+        correct = isinstance(password, str) and check_password_hash(user["password_hash"] if user else UNKNOWN_USER_HASH, password[:200])
+        if not user or not correct:
+            raise BadRequest("Wrong email or password.", 401)
+        return jsonify(start_session(user))
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return "", 204
+
+    @app.get("/me")
+    @signed_in
+    def me():
+        return jsonify(public(g.user))
+
+    # Claims
+
+    @app.post("/medverify/check")
+    @signed_in
+    def check_claim():
+        text = text_field(body(), "input", "A claim or link", MAX_INPUT)
+        result = process_claim(text, gemini)
+        db.claims.insert_one({**result, "user_id": g.user["_id"], "input": text, "checked_at": datetime.now(timezone.utc)})
+        return jsonify(result)
+
+    def own(collection, sort_by):
+        rows = []
+        for row in collection.find({"user_id": g.user["_id"]}).sort(sort_by, DESCENDING).limit(50):
+            row["id"] = str(row.pop("_id"))
+            del row["user_id"]
+            row[sort_by] = row[sort_by].replace(tzinfo=timezone.utc).isoformat()
+            rows.append(row)
+        return jsonify(rows)
+
+    @app.get("/medverify/history")
+    @signed_in
+    def history():
+        return own(db.claims, "checked_at")
+
+    @app.get("/medverify/submissions")
+    @signed_in
+    def submissions():
+        return own(db.submissions, "submitted_at")
+
+    @app.post("/medverify/submissions")
+    @signed_in
+    def submit_claim():
+        data = body()
+        if data.get("verdict") not in ("correct", "incorrect"):
+            raise BadRequest("Choose whether the claim is correct or incorrect.")
+        db.submissions.insert_one({
+            "user_id": g.user["_id"],
+            "claim": text_field(data, "claim", "The claim", 2000),
+            "verdict": data["verdict"],
+            "reasoning": text_field(data, "reasoning", "Your reasoning", 5000, required=False),
+            "sources": text_field(data, "sources", "Sources", 2000, required=False),
+            "submitted_at": datetime.now(timezone.utc),
+        })
+        return "", 201
+
+    return app
+
+
+def main():
+    load_dotenv()
+    missing = [name for name in ("GEMINI_API_KEY", "MONGO_URI", "SECRET_KEY") if not os.environ.get(name)]
+    if missing:
+        raise SystemExit(f"Set {', '.join(missing)} in backend/.env. See .env.example")
+
+    from google import genai
+    from google.genai import types
+
+    gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=30_000))
+    db = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=5000).get_default_database("medverify")
+    secure = os.environ.get("SECURE_COOKIES") == "true"
+    # Not port 5000: macOS uses that one for AirPlay.
+    create_app(db, gemini, os.environ["SECRET_KEY"], secure).run(port=int(os.environ.get("PORT", 5001)))
+
+
+if __name__ == "__main__":
+    main()
