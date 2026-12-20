@@ -211,7 +211,7 @@ const AppLayout = ({ activePage, setPage, user, onLogout }) => {
             <div className="flex-grow w-full flex items-center justify-center">
                 {renderActivePage()}
             </div>
-            <footer className="text-center text-gray-600 pt-12"><p>Team Sudo Su | DSCE BRUTEFORCE Hackathon</p></footer>
+            <footer className="text-center text-gray-600 pt-12"><p>Med Verify</p></footer>
         </div>
     );
 };
